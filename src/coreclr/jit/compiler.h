@@ -6879,8 +6879,10 @@ public:
     PhaseStatus fgExpandStaticInit();
     bool fgExpandStaticInitForCall(BasicBlock** pBlock, Statement* stmt, GenTreeCall* call);
 
-    PhaseStatus fgExpandStackArrayAllocations();
     bool fgExpandStackArrayAllocation(BasicBlock* pBlock, Statement* stmt, GenTreeCall* call);
+    void fgInitializeStackAllocation(BasicBlock* block, Statement* stmt, GenTreeCall* call, GenTree* storage,
+                                     bool isArray);
+    void fgZeroInitStackObject(unsigned local, BasicBlock* block, Statement* stmt);
 
     PhaseStatus fgVNBasedIntrinsicExpansion();
     bool fgVNBasedIntrinsicExpansionForCall(BasicBlock** pBlock, Statement* stmt, GenTreeCall* call);
@@ -8436,6 +8438,7 @@ public:
     {
         OPK_INVALID,
         OPK_ARRAYLEN,
+        OPK_REFERENCE_SOURCE,
         OPK_NULLCHECK
     };
 

@@ -2729,151 +2729,98 @@ bool Compiler::fgLateCastExpansionForCall(BasicBlock** pBlock, Statement* stmt, 
 }
 
 //------------------------------------------------------------------------------
-// fgExpandStackArrayAllocations : expand "new helpers" for stack arrays
+// ExpandAllocations: Resolve the storage of deferred allocations and expand stack allocations.
 //
-// Returns:
-//    PhaseStatus indicating what, if anything, was changed.
-//
-PhaseStatus Compiler::fgExpandStackArrayAllocations()
+void ObjectAllocator::ExpandAllocations()
 {
-    PhaseStatus result = PhaseStatus::MODIFIED_NOTHING;
-
-    if (!doesMethodHaveStackAllocatedArray())
+    if (!m_hasDeferredAllocations && !m_compiler->doesMethodHaveStackAllocatedArray())
     {
-        // The method being compiled doesn't have any stack allocated arrays.
-        return result;
+        return;
     }
 
-    // Find allocation sites, and transform them into initializations of the
-    // array method table and length, and replace the allocation call with
-    // the address of the local array.
-    //
-    bool modified = false;
-
-    for (BasicBlock* const block : Blocks())
-    {
-        for (Statement* const stmt : block->Statements())
+    ::DoPhase(m_compiler, PHASE_EXPAND_ALLOCATIONS, [this]() {
+        if (m_hasDeferredAllocations)
         {
-            // A single statement can contain more than one allocation. Expanding one splits
-            // the statement's tree and leaves the remainder (which may hold further
-            // allocations) in "stmt", so keep rescanning it until nothing is left to expand.
-            //
-            bool expanded = true;
+            ResolveEscapeUses();
+        }
 
-            while (expanded)
+        for (BasicBlock* const block : m_compiler->Blocks())
+        {
+            for (Statement* const stmt : block->Statements())
             {
-                expanded = false;
+                // A single statement can contain more than one allocation. Expanding one splits
+                // the statement's tree and leaves the remainder (which may hold further
+                // allocations) in "stmt", so keep rescanning it until nothing is left to expand.
+                //
+                bool expanded = true;
 
-                if ((stmt->GetRootNode()->gtFlags & GTF_CALL) == 0)
+                while (expanded)
                 {
-                    break;
-                }
+                    expanded = false;
 
-                for (GenTree* const tree : stmt->TreeList())
-                {
-                    if (!tree->IsCall())
+                    if ((stmt->GetRootNode()->gtFlags & GTF_CALL) == 0)
                     {
-                        continue;
+                        break;
                     }
 
-                    if (fgExpandStackArrayAllocation(block, stmt, tree->AsCall()))
+                    for (GenTree* const tree : stmt->TreeList())
                     {
-                        modified = true;
-                        expanded = true;
-                        break;
+                        if (!tree->IsCall())
+                        {
+                            continue;
+                        }
+
+                        if ((m_hasDeferredAllocations && ExpandDeferredAllocation(block, stmt, tree->AsCall())) ||
+                            m_compiler->fgExpandStackArrayAllocation(block, stmt, tree->AsCall()))
+                        {
+                            expanded = true;
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
-
-    // we cant assert(modified) here as array allocation sites may
-    // have been unreachable or dead-coded.
-    //
-    return modified ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
+    });
 }
 
 //------------------------------------------------------------------------------
-// fgExpandStackArrayAllocation: expand new array helpers for stack allocated arrays
-//
-// Arguments:
-//    block -  block containing the helper call to expand
-//    stmt   - Statement containing the helper call
-//    call   - The helper call
-//
-// Returns:
-//    true if a runtime lookup was found and expanded.
-//
+// fgExpandStackArrayAllocation: Expand a helper already assigned a stack array local.
 bool Compiler::fgExpandStackArrayAllocation(BasicBlock* block, Statement* stmt, GenTreeCall* call)
 {
-    if (!call->IsHelperCall())
+    if (!call->IsHelperCall() || (call->gtArgs.FindWellKnownArg(WellKnownArg::StackArrayLocal) == nullptr))
     {
         return false;
     }
+    fgInitializeStackAllocation(block, stmt, call, nullptr, /* isArray */ true);
+    return true;
+}
 
-    const CorInfoHelpFunc helper         = call->GetHelperNum();
-    int                   lengthArgIndex = -1;
-    int                   typeArgIndex   = -1;
-
-    switch (helper)
-    {
-        case CORINFO_HELP_NEWARR_1_DIRECT:
-        case CORINFO_HELP_NEWARR_1_VC:
-        case CORINFO_HELP_NEWARR_1_PTR:
-        case CORINFO_HELP_NEWARR_1_ALIGN8:
-            lengthArgIndex = 1;
-            typeArgIndex   = 0;
-            break;
-
-        case CORINFO_HELP_READYTORUN_NEWARR_1:
-            lengthArgIndex = 0;
-            break;
-
-        default:
-            return false;
-    }
-
-    // If this is a local array, the new helper will have an arg for the array's address
-    //
-    CallArg* const stackLocalAddressArg = call->gtArgs.FindWellKnownArg(WellKnownArg::StackArrayLocal);
-
-    if (stackLocalAddressArg == nullptr)
-    {
-        return false;
-    }
-
-    JITDUMP("Expanding new array helper for stack allocated array at [%06d] in " FMT_BB ":\n", dspTreeID(call),
-            block->bbNum);
-    DISPTREE(call);
-    JITDUMP("\n");
-
+// Initialize the selected stack home at the original allocation's evaluation point.
+void Compiler::fgInitializeStackAllocation(
+    BasicBlock* block, Statement* stmt, GenTreeCall* call, GenTree* stackLocalAddress, bool isArray)
+{
     Statement* newStmt = nullptr;
     GenTree**  callUse = nullptr;
-    bool       split   = gtSplitTree(block, stmt, call, &newStmt, &callUse);
-
-    if (split)
+    gtSplitTree(block, stmt, call, &newStmt, &callUse);
+    for (; (newStmt != nullptr) && (newStmt != stmt); newStmt = newStmt->GetNextStmt())
     {
-        while ((newStmt != nullptr) && (newStmt != stmt))
-        {
-            fgMorphStmtBlockOps(block, newStmt);
-            newStmt = newStmt->GetNextStmt();
-        }
+        fgMorphStmtBlockOps(block, newStmt);
     }
 
-    GenTree* const stackLocalAddress = stackLocalAddressArg->GetNode();
-
-    // Initialize the array method table pointer.
-    //
-    GenTree* mt = nullptr;
-    if (typeArgIndex == -1)
+    // Splitting evaluates the helper arguments, including any setup for late arguments.
+    // Read the resulting operand edges after the split.
+    const bool initializeStorage = stackLocalAddress != nullptr;
+    if (!initializeStorage)
     {
-        CORINFO_CLASS_HANDLE arrayClsHnd = (CORINFO_CLASS_HANDLE)call->compileTimeHelperArgumentHandle;
-        assert(arrayClsHnd != NO_CLASS_HANDLE);
-        mt = gtNewIconEmbClsHndNode(arrayClsHnd);
+        stackLocalAddress = call->gtArgs.FindWellKnownArg(WellKnownArg::StackArrayLocal)->GetNode();
     }
-    else
+    const bool r2r       = call->IsHelperCall(CORINFO_HELP_READYTORUN_NEWARR_1);
+    GenTree*   mt        = r2r ? gtNewIconEmbClsHndNode((CORINFO_CLASS_HANDLE)call->compileTimeHelperArgumentHandle)
+                               : call->gtArgs.GetUserArgByIndex(0)->GetNode();
+    GenTree*   lengthArg = isArray ? call->gtArgs.GetUserArgByIndex(r2r ? 0 : 1)->GetNode() : nullptr;
+    if (initializeStorage)
     {
-        mt = call->gtArgs.GetUserArgByIndex(typeArgIndex)->GetNode();
+        fgZeroInitStackObject(stackLocalAddress->AsLclFld()->GetLclNum(), block, stmt);
     }
     GenTree* const   mtStore = gtNewStoreValueNode(TYP_I_IMPL, stackLocalAddress, mt);
     Statement* const mtStmt  = fgNewStmtFromTree(mtStore);
@@ -2881,14 +2828,14 @@ bool Compiler::fgExpandStackArrayAllocation(BasicBlock* block, Statement* stmt, 
 
     // Initialize the array length.
     //
-    GenTree* const   lengthArg     = call->gtArgs.GetUserArgByIndex(lengthArgIndex)->GetNode();
-    GenTree* const   lengthArgInt  = fgOptimizeCast(gtNewCastNode(TYP_INT, lengthArg, false, TYP_INT));
-    GenTree* const   lengthAddress = gtNewOperNode(GT_ADD, TYP_I_IMPL, gtCloneExpr(stackLocalAddress),
-                                                   gtNewIconNode(OFFSETOF__CORINFO_Array__length, TYP_I_IMPL));
-    GenTree* const   lengthStore   = gtNewStoreValueNode(TYP_INT, lengthAddress, lengthArgInt);
-    Statement* const lenStmt       = fgNewStmtFromTree(lengthStore);
-
-    fgInsertStmtBefore(block, stmt, lenStmt);
+    if (lengthArg != nullptr)
+    {
+        GenTree* lengthArgInt  = fgOptimizeCast(gtNewCastNode(TYP_INT, lengthArg, false, TYP_INT));
+        GenTree* lengthAddress = gtNewOperNode(GT_ADD, stackLocalAddress->TypeGet(), gtCloneExpr(stackLocalAddress),
+                                               gtNewIconNode(OFFSETOF__CORINFO_Array__length, TYP_I_IMPL));
+        GenTree* lengthStore   = gtNewStoreValueNode(TYP_INT, lengthAddress, lengthArgInt);
+        fgInsertStmtBefore(block, stmt, fgNewStmtFromTree(lengthStore));
+    }
 
     // Replace call with local address
     //
@@ -2897,6 +2844,4 @@ bool Compiler::fgExpandStackArrayAllocation(BasicBlock* block, Statement* stmt, 
 
     fgMorphStmtBlockOps(block, stmt);
     gtUpdateStmtSideEffects(stmt);
-
-    return true;
 }

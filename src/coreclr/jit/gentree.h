@@ -4228,6 +4228,36 @@ struct GenTreeBox : public GenTreeUnOp
     }
 };
 
+// Immutable allocation identity shared by clones of a deferred helper.
+struct DeferredAllocationInfo
+{
+    unsigned             index;
+    CORINFO_CLASS_HANDLE cls;
+    unsigned             length;
+    bool                 isArray;
+};
+
+// An escape edge in the object connection graph. A surviving use requires its
+// input to have the original GC type and layout at this boundary.
+struct GenTreeHeapValue final : public GenTreeUnOp
+{
+    unsigned     gtEscapeIndex;
+    unsigned     gtReachingIndex;
+    ClassLayout* gtLayout;
+
+    GenTreeHeapValue(var_types type, GenTree* value, unsigned index, ClassLayout* layout)
+        : GenTreeUnOp(GT_HEAP_VALUE, type, value)
+        , gtEscapeIndex(index)
+        , gtReachingIndex(index)
+        , gtLayout(layout)
+    {
+        gtFlags |= value->gtFlags & GTF_COLON_COND;
+    }
+#if DEBUGGABLE_GENTREE
+    GenTreeHeapValue() = default;
+#endif
+};
+
 // GenTreeFieldAddr -- data member address (GT_FIELD_ADDR)
 struct GenTreeFieldAddr : public GenTreeUnOp
 {
@@ -4418,6 +4448,7 @@ enum GenTreeCallFlags : unsigned int
     GTF_CALL_M_CAST_CAN_BE_EXPANDED    = 0x02000000, // this cast (helper call) can be expanded if it's profitable. To be removed.
     GTF_CALL_M_CAST_OBJ_NONNULL        = 0x04000000, // if we expand this specific cast we don't need to check the input object for null
                                                      // NOTE: if needed, this flag can be removed, and we can introduce new _NONNUL cast helpers
+    GTF_CALL_M_DEFERRED_ALLOCATION     = 0x08000000, // storage is selected when escape witnesses are resolved
 };
 
 inline constexpr GenTreeCallFlags operator ~(GenTreeCallFlags a)
@@ -5833,6 +5864,7 @@ struct GenTreeCall final : public GenTree
         void*                gtStubCallStubAddr;   // GTF_CALL_VIRT_STUB - these are never inlined
         CORINFO_CLASS_HANDLE gtInitClsHnd;         // Used by static init helpers, represents a class they init
         IL_OFFSET            gtCastHelperILOffset; // Used by cast helpers to save corresponding IL offset
+        DeferredAllocationInfo* gtDeferredAllocation; // GTF_CALL_M_DEFERRED_ALLOCATION
     };
 
     union

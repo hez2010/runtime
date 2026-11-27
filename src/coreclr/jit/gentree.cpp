@@ -247,6 +247,7 @@ void GenTree::InitNodeSize()
     GenTree::s_gtNodeSizes[GT_CAST]          = TREE_NODE_SZ_LARGE;
     GenTree::s_gtNodeSizes[GT_FTN_ADDR]      = TREE_NODE_SZ_LARGE;
     GenTree::s_gtNodeSizes[GT_BOX]           = TREE_NODE_SZ_LARGE;
+    GenTree::s_gtNodeSizes[GT_HEAP_VALUE]    = TREE_NODE_SZ_LARGE;
     GenTree::s_gtNodeSizes[GT_INDEX_ADDR]    = TREE_NODE_SZ_LARGE;
     GenTree::s_gtNodeSizes[GT_BOUNDS_CHECK]  = TREE_NODE_SZ_SMALL;
     GenTree::s_gtNodeSizes[GT_ARR_ELEM]      = TREE_NODE_SZ_LARGE;
@@ -729,6 +730,9 @@ ClassLayout* GenTree::GetLayout(Compiler* compiler) const
         case GT_BLK:
         case GT_STORE_BLK:
             return AsBlk()->GetLayout();
+
+        case GT_HEAP_VALUE:
+            return AsHeapValue()->gtLayout;
 
         case GT_COMMA:
             return AsOp()->gtOp2->GetLayout(compiler);
@@ -2533,6 +2537,11 @@ bool GenTreeCall::Equals(GenTreeCall* c1, GenTreeCall* c2)
     {
         return false;
     }
+    if (((c1->gtCallMoreFlags & GTF_CALL_M_DEFERRED_ALLOCATION) != 0) &&
+        (c1->gtDeferredAllocation != c2->gtDeferredAllocation))
+    {
+        return false;
+    }
 
     if (c1->TypeGet() != c2->TypeGet())
     {
@@ -2994,7 +3003,15 @@ AGAIN:
                     }
                     break;
 
-                // For the ones below no extra argument matters for comparison.
+                case GT_HEAP_VALUE:
+                    if ((op1->AsHeapValue()->gtEscapeIndex != op2->AsHeapValue()->gtEscapeIndex) ||
+                        (op1->AsHeapValue()->gtReachingIndex != op2->AsHeapValue()->gtReachingIndex) ||
+                        (op1->AsHeapValue()->gtLayout != op2->AsHeapValue()->gtLayout))
+                    {
+                        return false;
+                    }
+                    break;
+
                 case GT_RUNTIMELOOKUP:
                     break;
 
@@ -3614,6 +3631,11 @@ AGAIN:
                 case GT_RUNTIMELOOKUP:
                     hash = genTreeHashAdd(hash, static_cast<unsigned>(
                                                     reinterpret_cast<uintptr_t>(tree->AsRuntimeLookup()->gtHnd)));
+                    break;
+                case GT_HEAP_VALUE:
+                    hash = genTreeHashAdd(hash, tree->AsHeapValue()->gtEscapeIndex);
+                    hash = genTreeHashAdd(hash, tree->AsHeapValue()->gtReachingIndex);
+                    hash = genTreeHashAdd(hash, tree->AsHeapValue()->gtLayout);
                     break;
                 case GT_BLK:
                     hash =
@@ -11696,6 +11718,15 @@ GenTree* Compiler::gtCloneExpr(GenTree* tree)
             }
             break;
 
+            case GT_HEAP_VALUE:
+            {
+                GenTreeHeapValue* value = tree->AsHeapValue();
+                copy                    = new (this, GT_HEAP_VALUE)
+                    GenTreeHeapValue(value->TypeGet(), value->gtOp1, value->gtEscapeIndex, value->gtLayout);
+                copy->AsHeapValue()->gtReachingIndex = value->gtReachingIndex;
+                break;
+            }
+
             case GT_STOREIND:
                 copy = new (this, GT_STOREIND)
                     GenTreeStoreInd(tree->TypeGet(), tree->AsIndir()->Addr(), tree->AsIndir()->Data());
@@ -12397,6 +12428,7 @@ GenTreeUseEdgeIterator::GenTreeUseEdgeIterator(GenTree* node)
         case GT_IND:
         case GT_BLK:
         case GT_BOX:
+        case GT_HEAP_VALUE:
         case GT_ALLOCOBJ:
         case GT_RUNTIMELOOKUP:
         case GT_ARR_ADDR:

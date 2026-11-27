@@ -161,9 +161,17 @@ class ObjectAllocator final : public Phase
         ObjectAllocationType const m_allocType;
         const char*                m_onHeapReason;
         bool                       m_bashCall;
+        bool                       m_deferred = false;
     };
 
     typedef SmallHashTable<unsigned int, unsigned int, 8U> LocalToLocalMap;
+
+    struct EscapeUse
+    {
+        GenTree**         use;
+        unsigned          index;
+        GenTreeHeapValue* marker = nullptr;
+    };
 
     //===============================================================================
     // Data members
@@ -174,6 +182,11 @@ class ObjectAllocator final : public Phase
     BitVecTraits m_bitVecTraits;
     unsigned     m_unknownSourceIndex;
     BitVec       m_EscapingPointers;
+    BitVec                    m_conditionalEscapes;
+    BitVec                    m_requiredOnHeap;
+    bool                      m_trackEscapeUses = false;
+    jitstd::vector<EscapeUse> m_escapeUses;
+    bool                      m_hasDeferredAllocations = false;
     // Tracked locals with at least one non-trivial use (see AnalyzeParentStack).
     // Locals that neither escape nor are used can stay as heap allocations and
     // be removed by later DCE.
@@ -209,6 +222,7 @@ public:
     ObjectAllocator(Compiler* comp);
     bool IsObjectStackAllocationEnabled() const;
     void EnableObjectStackAllocation();
+    void ExpandAllocations();
     bool CanAllocateLclVarOnStack(unsigned int         lclNum,
                                   CORINFO_CLASS_HANDLE clsHnd,
                                   ObjectAllocationType allocType,
@@ -268,7 +282,13 @@ private:
                                                BasicBlock*          block,
                                                Statement*           stmt);
     struct BuildConnGraphVisitorCallbackData;
-    void AnalyzeParentStack(ArrayStack<GenTree*>* parentStack, unsigned int lclNum, BasicBlock* block);
+    void AnalyzeParentStack(ArrayStack<GenTree*>* parentStack, unsigned int lclNum, BasicBlock* block, GenTree** use);
+    void RecordEscapeUses();
+    void DeferAllocation(AllocationCandidate& candidate, GenTreeCall* call, CORINFO_CLASS_HANDLE cls, unsigned length);
+    ClassLayout* GetStackObjectLayout(CORINFO_CLASS_HANDLE cls);
+    void         ResolveEscapeUses();
+    bool         ExpandDeferredAllocation(BasicBlock* block, Statement* stmt, GenTreeCall* call);
+    bool         ArrayNeedsEightByteAlignment(GenTreeCall* call, CORINFO_CLASS_HANDLE clsHnd);
     void UpdateStoreType(GenTree* store, var_types newType);
     void UpdateAncestorTypes(
         GenTree* tree, ArrayStack<GenTree*>* parentStack, var_types newType, ClassLayout* newLayout, bool retypeFields);

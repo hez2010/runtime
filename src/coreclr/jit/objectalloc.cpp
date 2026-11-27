@@ -42,6 +42,7 @@ ObjectAllocator::ObjectAllocator(Compiler* comp)
     , m_bvCount(0)
     , m_bitVecTraits(BitVecTraits(comp->lvaCount, comp))
     , m_unknownSourceIndex(BAD_VAR_NUM)
+    , m_escapeUses(comp->getAllocator(CMK_ObjectAllocator))
     , m_HeapLocalToStackObjLocalMap(comp->getAllocator(CMK_ObjectAllocator))
     , m_HeapLocalToStackArrLocalMap(comp->getAllocator(CMK_ObjectAllocator))
     , m_ConnGraphAdjacencyMatrix(nullptr)
@@ -239,6 +240,18 @@ PhaseStatus ObjectAllocator::DoPhase()
     {
         assert(enabled);
         ComputeStackObjectPointers(&m_bitVecTraits);
+    }
+
+    for (const EscapeUse& escape : m_escapeUses)
+    {
+        if ((escape.marker != nullptr) && (!m_hasDeferredAllocations || !MayIndexPointToStack(escape.index)))
+        {
+            escape.marker->ReplaceWith(escape.marker->gtOp1, m_compiler);
+        }
+    }
+
+    if (didStackAllocate)
+    {
         RewriteUses();
     }
 
@@ -428,50 +441,23 @@ void ObjectAllocator::PrepareAnalysis()
     // If we are going to do any conditional escape analysis, determine
     // how much extra BV space we'll need.
     //
-    bool const hasEnumeratorLocals = m_compiler->hasImpEnumeratorGdvLocalMap();
-
-    if (hasEnumeratorLocals)
-    {
-        unsigned const enumeratorLocalCount = m_compiler->getImpEnumeratorGdvLocalMap()->GetCount();
-        assert(enumeratorLocalCount > 0);
-
-        // For now, disable conditional escape analysis with OSR
-        // since the dominance picture is muddled at this point.
-        //
-        // The conditionally escaping allocation sites will likely be in loops anyways.
-        //
-        bool const enableConditionalEscape = JitConfig.JitObjectStackAllocationConditionalEscape() > 0;
-        bool const isOSR                   = m_compiler->opts.IsOSR();
-
-        if (enableConditionalEscape && !isOSR)
-        {
-
+    bool conditional = (JitConfig.JitObjectStackAllocationConditionalEscape() > 0) && !m_compiler->opts.IsOSR();
 #ifdef DEBUG
-            static ConfigMethodRange JitObjectStackAllocationConditionalEscapeRange;
-            JitObjectStackAllocationConditionalEscapeRange.EnsureInit(
-                JitConfig.JitObjectStackAllocationConditionalEscapeRange());
-            const unsigned hash    = m_compiler->info.compMethodHash();
-            const bool     inRange = JitObjectStackAllocationConditionalEscapeRange.Contains(hash);
-#else
-            const bool inRange = true;
+    static ConfigMethodRange conditionalRange;
+    conditionalRange.EnsureInit(JitConfig.JitObjectStackAllocationConditionalEscapeRange());
+    conditional &= conditionalRange.Contains(m_compiler->info.compMethodHash());
 #endif
-
-            if (inRange)
-            {
-                JITDUMP("Enabling conditional escape analysis [%u pseudos]\n", enumeratorLocalCount);
-                m_maxPseudos = enumeratorLocalCount;
-            }
-            else
-            {
-                JITDUMP("Not enabling conditional escape analysis (disabled by range config)\n");
-            }
-        }
-        else
-        {
-            JITDUMP("Not enabling conditional escape analysis [%u pseudos]: %s\n", enumeratorLocalCount,
-                    enableConditionalEscape ? "OSR" : "disabled by config");
-        }
+    if (conditional && m_compiler->hasImpEnumeratorGdvLocalMap())
+    {
+        m_maxPseudos = m_compiler->getImpEnumeratorGdvLocalMap()->GetCount();
+        assert(m_maxPseudos > 0);
+        JITDUMP("Enabling conditional escape analysis [%u pseudos]\n", m_maxPseudos);
     }
+
+    // Enumerator specialization can clone and rewrite uses of the original locals.
+    m_trackEscapeUses = conditional && !CanHavePseudos() && !m_compiler->compIsAsync() &&
+                        (m_compiler->compHndBBtabCount == 0) && (m_compiler->fgBBcount > 1) &&
+                        !m_compiler->m_dfsTree->HasCycle();
 
 #ifdef DEBUG
     if (m_trackFields)
@@ -582,6 +568,7 @@ void ObjectAllocator::DoAnalysis()
 
         MarkEscapingVarsAndBuildConnGraph();
         ComputeEscapingNodes(&m_bitVecTraits, m_EscapingPointers);
+        RecordEscapeUses();
 
         // Every escaping local is also (by definition) used: the value flows
         // somewhere we can't see. Seed the used set with the escape set so that
@@ -621,6 +608,29 @@ void ObjectAllocator::DoAnalysis()
 #endif
 
     m_AnalysisDone = true;
+}
+
+// The edge from an escaping use to its local is conditional on that use surviving.
+// All assignments below that edge remain ordinary edges in the connection graph.
+void ObjectAllocator::RecordEscapeUses()
+{
+    m_conditionalEscapes = BitVecOps::MakeEmpty(&m_bitVecTraits);
+    for (EscapeUse& escape : m_escapeUses)
+    {
+        if (CanIndexEscape(escape.index))
+        {
+            continue;
+        }
+        GenTree*     value  = *escape.use;
+        ClassLayout* layout = value->TypeIs(TYP_STRUCT) ? value->GetLayout(m_compiler) : nullptr;
+        escape.marker = new (m_compiler, GT_HEAP_VALUE) GenTreeHeapValue(value->TypeGet(), value, escape.index, layout);
+        *escape.use   = escape.marker;
+        BitVecOps::AddElemD(&m_bitVecTraits, m_conditionalEscapes, escape.index);
+    }
+    if (!m_escapeUses.empty())
+    {
+        ComputeConnGraphClosure(&m_bitVecTraits, m_conditionalEscapes, "conditional escape");
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -693,12 +703,12 @@ void ObjectAllocator::MarkEscapingVarsAndBuildConnGraph()
             else if (tree->OperIs(GT_LCL_VAR))
             {
                 assert(tree == m_ancestors.Top());
-                m_allocator->AnalyzeParentStack(&m_ancestors, lclIndex, m_block);
+                m_allocator->AnalyzeParentStack(&m_ancestors, lclIndex, m_block, use);
             }
             else if (tree->OperIs(GT_LCL_ADDR) && lclDsc->TypeIs(TYP_STRUCT))
             {
                 assert(tree == m_ancestors.Top());
-                m_allocator->AnalyzeParentStack(&m_ancestors, lclIndex, m_block);
+                m_allocator->AnalyzeParentStack(&m_ancestors, lclIndex, m_block, use);
             }
             else if (tree->OperIs(GT_LCL_FLD))
             {
@@ -1006,17 +1016,19 @@ void ObjectAllocator::ComputeEscapingNodes(BitVecTraits* bitVecTraits, BitVec& e
 //                     reachable from the initial set via connection-graph edges
 //                     (an edge dst -> src means the value of src flowed into dst,
 //                     so any property of dst also holds for src).
-//    setName        - Human-readable name of the set for JITDUMP output
+//    setName        - Name for tracing while the early local numbering is valid, or nullptr.
 //
 // Notes:
-//    Mirrors the propagation in ComputeEscapingNodes but for arbitrary attributes
-//    (currently used for "used" tracking).
+//    Follows the assignment edges to all contributing sources.
 //
 void ObjectAllocator::ComputeConnGraphClosure(BitVecTraits* bitVecTraits, BitVec& nodes, const char* setName)
 {
     BitVec nodesToProcess = BitVecOps::MakeCopy(bitVecTraits, nodes);
 
-    JITDUMP("\nComputing %s closure\n\n", setName);
+    if (setName != nullptr)
+    {
+        JITDUMP("\nComputing %s closure\n\n", setName);
+    }
 
     bool               doOneMoreIteration = true;
     BitSetShortLongRep newNodes           = BitVecOps::UninitVal();
@@ -1040,7 +1052,7 @@ void ObjectAllocator::ComputeConnGraphClosure(BitVecTraits* bitVecTraits, BitVec
                 BitVecOps::RemoveElemD(bitVecTraits, nodesToProcess, lclIndex);
 
 #ifdef DEBUG
-                if (!BitVecOps::IsEmpty(bitVecTraits, newNodes))
+                if ((setName != nullptr) && !BitVecOps::IsEmpty(bitVecTraits, newNodes))
                 {
                     BitVecOps::Iter newIterator(bitVecTraits, newNodes);
                     unsigned int    newLclIndex;
@@ -1438,7 +1450,16 @@ void ObjectAllocator::MorphAllocObjNode(AllocationCandidate& candidate)
         // We keep the set of possibly-stack-pointing pointers as a superset of the set of
         // definitely-stack-pointing pointers. All definitely-stack-pointing pointers are in both
         // sets.
-        MarkLclVarAsDefinitelyStackPointing(lclNum);
+        if (candidate.m_deferred)
+        {
+            // A deferred site can produce a real heap reference. Its address and aliases
+            // must be reported as managed byrefs until the decision is resolved.
+            AddConnGraphEdgeIndex(LocalToIndex(lclNum), m_unknownSourceIndex);
+        }
+        else
+        {
+            MarkLclVarAsDefinitelyStackPointing(lclNum);
+        }
         MarkLclVarAsPossiblyStackPointing(lclNum);
 
         // If this was conditionally escaping enumerator, establish a connection between this local
@@ -1658,6 +1679,13 @@ bool ObjectAllocator::MorphAllocObjNodeHelperArr(AllocationCandidate& candidate)
         return false;
     }
 
+    if (BitVecOps::IsMember(&m_bitVecTraits, m_conditionalEscapes, LocalToIndex(candidate.m_lclNum)))
+    {
+        unsigned length = (unsigned)len->AsIntCon()->IconValue();
+        DeferAllocation(candidate, call, clsHnd, length);
+        return true;
+    }
+
     JITDUMP("Allocating V%02u on the stack\n", candidate.m_lclNum);
     const unsigned int stackLclNum =
         MorphNewArrNodeIntoStackAlloc(call, clsHnd, (unsigned int)len->AsIntCon()->IconValue(), blockSize,
@@ -1713,30 +1741,194 @@ bool ObjectAllocator::MorphAllocObjNodeHelperObj(AllocationCandidate& candidate)
         return false;
     }
 
+    if (BitVecOps::IsMember(&m_bitVecTraits, m_conditionalEscapes, LocalToIndex(lclNum)))
+    {
+        GenTreeAllocObj* alloc = data->AsAllocObj();
+        if ((alloc->gtNewHelper == CORINFO_HELP_READYTORUN_NEW) || alloc->gtHelperHasSideEffects ||
+            ((alloc->gtFlags & GTF_ALLOCOBJ_EMPTY_STATIC) != 0))
+        {
+            candidate.m_onHeapReason = "[requires original allocation]";
+            return false;
+        }
+        GenTreeCall* call                    = MorphAllocObjNodeIntoHelperCall(alloc)->AsCall();
+        candidate.m_tree->AsLclVar()->Data() = call;
+        candidate.m_tree->AddAllEffectsFlags(call);
+        DeferAllocation(candidate, call, clsHnd, 0);
+        return true;
+    }
+
     JITDUMP("Allocating V%02u on the stack\n", lclNum);
-
-    ClassLayout* layout = nullptr;
-
     if (isValueClass)
     {
-        CORINFO_CLASS_HANDLE boxedClsHnd = m_compiler->info.compCompHnd->getTypeForBox(clsHnd);
-        assert(boxedClsHnd != NO_CLASS_HANDLE);
-        ClassLayout* structLayout = m_compiler->typGetObjLayout(boxedClsHnd);
-        layout                    = GetBoxedLayout(structLayout);
         m_compiler->Metrics.StackAllocatedBoxedValueClasses++;
     }
     else
     {
-        layout = m_compiler->typGetObjLayout(clsHnd);
         m_compiler->Metrics.StackAllocatedRefClasses++;
     }
 
-    const unsigned int stackLclNum =
-        MorphAllocObjNodeIntoStackAlloc(data->AsAllocObj(), layout, candidate.m_block, candidate.m_statement);
+    const unsigned int stackLclNum = MorphAllocObjNodeIntoStackAlloc(data->AsAllocObj(), GetStackObjectLayout(clsHnd),
+                                                                     candidate.m_block, candidate.m_statement);
     m_HeapLocalToStackObjLocalMap.AddOrUpdate(lclNum, stackLclNum);
 
     candidate.m_bashCall = true;
 
+    return true;
+}
+
+// The helper carries the allocation site through cloning and substitution. The address
+// it produces is a managed byref in either the heap or stack representation.
+void ObjectAllocator::DeferAllocation(AllocationCandidate& candidate,
+                                      GenTreeCall*         call,
+                                      CORINFO_CLASS_HANDLE cls,
+                                      unsigned             length)
+{
+    call->gtCallMoreFlags |= GTF_CALL_M_DEFERRED_ALLOCATION;
+    call->gtDeferredAllocation = new (m_compiler, CMK_ObjectAllocator)
+        DeferredAllocationInfo{LocalToIndex(candidate.m_lclNum), cls, length, candidate.m_allocType != OAT_NEWOBJ};
+    call->ChangeType(TYP_BYREF);
+    call->gtReturnType       = TYP_BYREF;
+    candidate.m_deferred     = true;
+    m_hasDeferredAllocations = true;
+    JITDUMP("Deferring allocation of V%02u (graph node %u)\n", candidate.m_lclNum, call->gtDeferredAllocation->index);
+}
+
+ClassLayout* ObjectAllocator::GetStackObjectLayout(CORINFO_CLASS_HANDLE cls)
+{
+    if (m_compiler->info.compCompHnd->isValueClass(cls))
+    {
+        CORINFO_CLASS_HANDLE boxedClass = m_compiler->info.compCompHnd->getTypeForBox(cls);
+        assert(boxedClass != NO_CLASS_HANDLE);
+        return GetBoxedLayout(m_compiler->typGetObjLayout(boxedClass));
+    }
+    return m_compiler->typGetObjLayout(cls);
+}
+
+// Read the remaining escape roots and evaluate the connection graph built before morph.
+// The optimized IR need not retain the original locals, statements or block identities.
+void ObjectAllocator::ResolveEscapeUses()
+{
+    class Visitor final : public GenTreeVisitor<Visitor>
+    {
+        ObjectAllocator* m_allocator;
+    public:
+        enum
+        {
+            DoPostOrder = true
+        };
+        bool changed;
+
+        Visitor(ObjectAllocator* allocator)
+            : GenTreeVisitor(allocator->m_compiler)
+            , m_allocator(allocator)
+        {
+        }
+
+        Compiler::fgWalkResult PostOrderVisit(GenTree** use, GenTree* user)
+        {
+            if (!(*use)->OperIs(GT_HEAP_VALUE))
+            {
+                return Compiler::WALK_CONTINUE;
+            }
+            GenTreeHeapValue* escape = (*use)->AsHeapValue();
+            if (escape->gtReachingIndex != BAD_VAR_NUM)
+            {
+                BitVecOps::AddElemD(&m_allocator->m_bitVecTraits, m_allocator->m_requiredOnHeap,
+                                    escape->gtReachingIndex);
+            }
+            GenTree* value = escape->gtOp1;
+            if (escape->TypeIs(TYP_STRUCT) &&
+                (!value->TypeIs(TYP_STRUCT) || (value->GetLayout(m_compiler) != escape->gtLayout)))
+            {
+                unsigned temp = m_compiler->lvaGrabTemp(true DEBUGARG("heap value"));
+                GenTree* save = m_compiler->gtNewTempStore(temp, value);
+                m_compiler->lvaSetVarDoNotEnregister(temp DEBUGARG(DoNotEnregisterReason::LocalField));
+                GenTree* view = m_compiler->gtNewLclFldNode(temp, TYP_STRUCT, 0, escape->gtLayout);
+                *use          = m_compiler->gtNewOperNode(GT_COMMA, TYP_STRUCT, save, view);
+            }
+            else if (!escape->TypeIs(value->TypeGet()))
+            {
+                *use = m_compiler->gtNewBitCastNode(escape->TypeGet(), value);
+            }
+            else
+            {
+                *use = value;
+            }
+            changed = true;
+            return Compiler::WALK_CONTINUE;
+        }
+    };
+    m_requiredOnHeap = BitVecOps::MakeEmpty(&m_bitVecTraits);
+    Visitor visitor(this);
+    for (BasicBlock* block : m_compiler->Blocks())
+    {
+        for (Statement* stmt : block->Statements())
+        {
+            visitor.changed = false;
+            visitor.WalkTree(stmt->GetRootNodePointer(), nullptr);
+            if (visitor.changed)
+            {
+                m_compiler->fgMorphStmtBlockOps(block, stmt);
+                m_compiler->gtUpdateStmtSideEffects(stmt);
+            }
+        }
+    }
+    ComputeConnGraphClosure(&m_bitVecTraits, m_requiredOnHeap, nullptr);
+}
+
+bool ObjectAllocator::ExpandDeferredAllocation(BasicBlock* block, Statement* stmt, GenTreeCall* call)
+{
+    if ((call->gtCallMoreFlags & GTF_CALL_M_DEFERRED_ALLOCATION) == 0)
+    {
+        return false;
+    }
+
+    const DeferredAllocationInfo& allocation = *call->gtDeferredAllocation;
+    call->gtCallMoreFlags &= ~GTF_CALL_M_DEFERRED_ALLOCATION;
+    if (BitVecOps::IsMember(&m_bitVecTraits, m_requiredOnHeap, allocation.index))
+    {
+        JITDUMP("Allocation at graph node %u requires the heap\n", allocation.index);
+        if (call->TypeIs(TYP_BYREF))
+        {
+            GenTree** use;
+            if (call->gtGetParent(&use) == nullptr)
+            {
+                use = stmt->GetRootNodePointer();
+            }
+            call->ChangeType(TYP_REF);
+            call->gtReturnType = TYP_REF;
+            *use               = m_compiler->gtNewBitCastNode(TYP_BYREF, call);
+        }
+        m_compiler->gtUpdateStmtSideEffects(stmt);
+        m_compiler->gtSetStmtInfo(stmt);
+        m_compiler->fgSetStmtSeq(stmt);
+        return true;
+    }
+
+    JITDUMP("Allocation at graph node %u has no surviving escape; expanding on stack\n", allocation.index);
+    unsigned     local  = m_compiler->lvaGrabTemp(false DEBUGARG("conditionally stack allocated object"));
+    ClassLayout* layout = allocation.isArray ? m_compiler->typGetArrayLayout(allocation.cls, allocation.length)
+                                             : GetStackObjectLayout(allocation.cls);
+    m_compiler->lvaSetStruct(local, layout, false);
+    m_compiler->lvaGetDesc(local)->lvStackAllocatedObject = true;
+    m_compiler->lvaSetVarAddrExposed(local DEBUGARG(AddressExposedReason::ESCAPE_ADDRESS));
+    GenTree* storage = m_compiler->gtNewLclVarAddrNode(local, TYP_BYREF);
+    if (allocation.isArray)
+    {
+#ifndef TARGET_64BIT
+        m_compiler->lvaGetDesc(local)->lvStructDoubleAlign = ArrayNeedsEightByteAlignment(call, allocation.cls);
+#endif
+        m_compiler->Metrics.StackAllocatedArrays++;
+    }
+    else if (m_compiler->info.compCompHnd->isValueClass(allocation.cls))
+    {
+        m_compiler->Metrics.StackAllocatedBoxedValueClasses++;
+    }
+    else
+    {
+        m_compiler->Metrics.StackAllocatedRefClasses++;
+    }
+    m_compiler->fgInitializeStackAllocation(block, stmt, call, storage, allocation.isArray);
     return true;
 }
 
@@ -1824,20 +2016,7 @@ unsigned int ObjectAllocator::MorphNewArrNodeIntoStackAlloc(GenTreeCall*        
     assert(newArr->GetHelperNum() != CORINFO_HELP_NEWARR_1_MAYBEFROZEN);
 
     const bool shortLifetime = false;
-    bool       alignTo8      = newArr->GetHelperNum() == CORINFO_HELP_NEWARR_1_ALIGN8;
-#ifdef FEATURE_64BIT_ALIGNMENT
-    if (!alignTo8)
-    {
-        CORINFO_CLASS_HANDLE elemClsHnd = NO_CLASS_HANDLE;
-        var_types elemType = JITtype2varType(m_compiler->info.compCompHnd->getChildType(clsHnd, &elemClsHnd));
-        alignTo8           = (elemType == TYP_LONG) || (elemType == TYP_DOUBLE);
-        if (elemType == TYP_STRUCT)
-        {
-            assert(elemClsHnd != NO_CLASS_HANDLE);
-            alignTo8 = m_compiler->info.compCompHnd->getClassAlignmentRequirement(elemClsHnd) == 8;
-        }
-    }
-#endif
+    bool               alignTo8      = ArrayNeedsEightByteAlignment(newArr, clsHnd);
     const unsigned int lclNum = m_compiler->lvaGrabTemp(shortLifetime DEBUGARG("stack allocated array temp"));
     LclVarDsc* const   lclDsc = m_compiler->lvaGetDesc(lclNum);
 
@@ -1849,28 +2028,7 @@ unsigned int ObjectAllocator::MorphNewArrNodeIntoStackAlloc(GenTreeCall*        
     m_compiler->lvaSetStruct(lclNum, m_compiler->typGetArrayLayout(clsHnd, length), /* unsafe */ false);
     lclDsc->lvStackAllocatedObject = true;
 
-    // Initialize the object memory if necessary.
-    bool bbInALoop  = block->HasFlag(BBF_BACKWARD_JUMP);
-    bool bbIsReturn = block->KindIs(BBJ_RETURN);
-    if (m_compiler->fgVarNeedsExplicitZeroInit(lclNum, bbInALoop, bbIsReturn))
-    {
-        //------------------------------------------------------------------------
-        // STMTx (IL 0x... ???)
-        //   *  STORE_LCL_VAR   struct
-        //   \--*  CNS_INT   int    0
-        //------------------------------------------------------------------------
-
-        GenTree*   init     = m_compiler->gtNewStoreLclVarNode(lclNum, m_compiler->gtNewIconNode(0));
-        Statement* initStmt = m_compiler->gtNewStmt(init);
-
-        m_compiler->fgInsertStmtBefore(block, stmt, initStmt);
-    }
-    else
-    {
-        JITDUMP("\nSuppressing zero-init for V%02u -- expect to zero in prolog\n", lclNum);
-        lclDsc->lvSuppressedZeroInit       = 1;
-        m_compiler->compSuppressedZeroInit = true;
-    }
+    m_compiler->fgZeroInitStackObject(lclNum, block, stmt);
 
 #ifndef TARGET_64BIT
     lclDsc->lvStructDoubleAlign = alignTo8;
@@ -1892,6 +2050,45 @@ unsigned int ObjectAllocator::MorphNewArrNodeIntoStackAlloc(GenTreeCall*        
     m_compiler->setMethodHasStackAllocatedArray();
 
     return lclNum;
+}
+
+//------------------------------------------------------------------------
+// fgZeroInitStackObject: Initialize the backing storage at the allocation or in the prolog.
+void Compiler::fgZeroInitStackObject(unsigned local, BasicBlock* block, Statement* stmt)
+{
+    if (fgVarNeedsExplicitZeroInit(local, block->HasFlag(BBF_BACKWARD_JUMP), block->KindIs(BBJ_RETURN)))
+    {
+        Statement* zero = fgNewStmtFromTree(gtNewStoreLclVarNode(local, gtNewIconNode(0)));
+        fgInsertStmtBefore(block, stmt, zero);
+        if (fgNodeThreading == NodeThreading::AllTrees)
+        {
+            fgMorphStmtBlockOps(block, zero);
+        }
+    }
+    else
+    {
+        JITDUMP("Suppressing zero-init for V%02u -- expect to zero in prolog\n", local);
+        lvaGetDesc(local)->lvSuppressedZeroInit = true;
+        compSuppressedZeroInit                  = true;
+    }
+}
+
+//------------------------------------------------------------------------
+// ArrayNeedsEightByteAlignment: Determine the stack alignment of an array.
+bool ObjectAllocator::ArrayNeedsEightByteAlignment(GenTreeCall* call, CORINFO_CLASS_HANDLE clsHnd)
+{
+    if (call->GetHelperNum() == CORINFO_HELP_NEWARR_1_ALIGN8)
+    {
+        return true;
+    }
+#ifdef FEATURE_64BIT_ALIGNMENT
+    CORINFO_CLASS_HANDLE element = NO_CLASS_HANDLE;
+    var_types            type    = JITtype2varType(m_compiler->info.compCompHnd->getChildType(clsHnd, &element));
+    return (type == TYP_LONG) || (type == TYP_DOUBLE) ||
+           ((type == TYP_STRUCT) && (m_compiler->info.compCompHnd->getClassAlignmentRequirement(element) == 8));
+#else
+    return false;
+#endif
 }
 
 //------------------------------------------------------------------------
@@ -1928,29 +2125,7 @@ unsigned int ObjectAllocator::MorphAllocObjNodeIntoStackAlloc(GenTreeAllocObj* a
     LclVarDsc* const lclDsc        = m_compiler->lvaGetDesc(lclNum);
     lclDsc->lvStackAllocatedObject = true;
 
-    // Initialize the object memory if necessary.
-    bool bbInALoop  = block->HasFlag(BBF_BACKWARD_JUMP);
-    bool bbIsReturn = block->KindIs(BBJ_RETURN);
-
-    if (m_compiler->fgVarNeedsExplicitZeroInit(lclNum, bbInALoop, bbIsReturn))
-    {
-        //------------------------------------------------------------------------
-        // STMTx (IL 0x... ???)
-        //   *  STORE_LCL_VAR   struct
-        //   \--*  CNS_INT   int    0
-        //------------------------------------------------------------------------
-
-        GenTree*   init     = m_compiler->gtNewStoreLclVarNode(lclNum, m_compiler->gtNewIconNode(0));
-        Statement* initStmt = m_compiler->gtNewStmt(init);
-
-        m_compiler->fgInsertStmtBefore(block, stmt, initStmt);
-    }
-    else
-    {
-        JITDUMP("\nSuppressing zero-init for V%02u -- expect to zero in prolog\n", lclNum);
-        lclDsc->lvSuppressedZeroInit       = 1;
-        m_compiler->compSuppressedZeroInit = true;
-    }
+    m_compiler->fgZeroInitStackObject(lclNum, block, stmt);
 
     // Initialize the vtable slot.
     //
@@ -2030,7 +2205,10 @@ unsigned int ObjectAllocator::MorphAllocObjNodeIntoStackAlloc(GenTreeAllocObj* a
 //    lclIndex        - Index for a tracked, unescaped local referenced at the top of the stack
 //    block           - basic block holding the trees
 //
-void ObjectAllocator::AnalyzeParentStack(ArrayStack<GenTree*>* parentStack, unsigned int lclIndex, BasicBlock* block)
+void ObjectAllocator::AnalyzeParentStack(ArrayStack<GenTree*>* parentStack,
+                                         unsigned int          lclIndex,
+                                         BasicBlock*           block,
+                                         GenTree**             use)
 {
     assert(parentStack != nullptr);
     assert(!CanIndexEscape(lclIndex));
@@ -2435,7 +2613,21 @@ void ObjectAllocator::AnalyzeParentStack(ArrayStack<GenTree*>* parentStack, unsi
         JITDUMPEXEC(DumpIndex(lclIndex));
         JITDUMP(" first escapes via [%06u]...[%06u]\n", m_compiler->dspTreeID(parentStack->Top()),
                 m_compiler->dspTreeID(parentStack->Top(parentIndex)));
-        MarkLclVarAsEscaping(lclNum);
+        if (m_trackEscapeUses && (*use)->OperIs(GT_LCL_VAR) && (*use)->TypeIs(TYP_REF, TYP_BYREF, TYP_STRUCT) &&
+            ((block != m_compiler->fgFirstBB) || (((*use)->gtFlags & GTF_COLON_COND) != 0)))
+        {
+            // BOX annotates its local operand. Place the witness outside the annotation.
+            if (parentStack->Top(1)->OperIs(GT_BOX))
+            {
+                bool found = parentStack->Top(2)->TryGetUse(parentStack->Top(1), &use);
+                assert(found);
+            }
+            m_escapeUses.push_back({use, lclIndex});
+        }
+        else
+        {
+            MarkLclVarAsEscaping(lclNum);
+        }
     }
 
     // If this use isn't a copy into another tracked local and isn't trivial,
@@ -2738,6 +2930,7 @@ void ObjectAllocator::UpdateAncestorTypes(
             }
 
             case GT_CALL:
+            case GT_HEAP_VALUE:
                 break;
 
             default:
@@ -2850,7 +3043,7 @@ void ObjectAllocator::RewriteUses()
             {
                 GenTree* const boxLcl = tree->AsOp()->gtGetOp1();
                 assert(boxLcl->OperIs(GT_LCL_VAR, GT_LCL_ADDR));
-                if (boxLcl->OperIs(GT_LCL_ADDR))
+                if (boxLcl->OperIs(GT_LCL_ADDR) || boxLcl->TypeIs(TYP_BYREF))
                 {
                     JITDUMP("Removing BOX wrapper [%06u]\n", m_compiler->dspTreeID(tree));
                     *use = boxLcl;

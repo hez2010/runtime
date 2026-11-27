@@ -268,9 +268,14 @@ GenTree* Compiler::optPropGetValueRec(unsigned lclNum, unsigned ssaNum, optPropK
 
         GenTree* defValue = ssaDefStore->Data();
 
+        bool entire = ssaDefStore->OperIs(GT_STORE_LCL_VAR) && (ssaDefStore->GetLclNum() == lclNum);
+        if ((valueKind == optPropKind::OPK_REFERENCE_SOURCE) &&
+            (!entire || defValue->TypeIs(TYP_REF) || !defValue->OperIs(GT_LCL_VAR)))
+        {
+            return entire ? defValue : nullptr;
+        }
         // Recursively track the value for "entire" stores.
-        if (ssaDefStore->OperIs(GT_STORE_LCL_VAR) && (ssaDefStore->GetLclNum() == lclNum) &&
-            defValue->OperIs(GT_LCL_VAR))
+        if (entire && defValue->OperIs(GT_LCL_VAR))
         {
             unsigned defValueLclNum = defValue->AsLclVar()->GetLclNum();
             unsigned defValueSsaNum = defValue->AsLclVar()->GetSsaNum();

@@ -11600,8 +11600,8 @@ const uint8_t ValueNumStore::s_vnfOpAttribs[VNF_COUNT] = {
 
 static genTreeOps genTreeOpsIllegalAsVNFunc[] = {GT_IND, // When we do heap memory.
                                                  GT_NULLCHECK, GT_QMARK, GT_COLON, GT_LOCKADD, GT_XADD, GT_XCHG,
-                                                 GT_CMPXCHG, GT_LCLHEAP, GT_BOX, GT_XORR, GT_XAND, GT_STORE_LCL_VAR,
-                                                 GT_STORE_LCL_FLD, GT_STOREIND, GT_STORE_BLK,
+                                                 GT_CMPXCHG, GT_LCLHEAP, GT_BOX, GT_HEAP_VALUE, GT_XORR, GT_XAND,
+                                                 GT_STORE_LCL_VAR, GT_STORE_LCL_FLD, GT_STOREIND, GT_STORE_BLK,
                                                  // These need special semantics:
                                                  GT_COMMA, // == second argument (but with exception(s) from first).
                                                  GT_ARR_ADDR, GT_BOUNDS_CHECK,
@@ -13652,14 +13652,15 @@ void Compiler::fgValueNumberTree(GenTree* tree)
                 assert(!isVolatile); // We don't expect both volatile and invariant
 
                 bool returnsTypeHandle = false;
-                if ((oper == GT_IND) && addr->TypeIs(TYP_REF) && tree->TypeIs(TYP_I_IMPL))
+                if ((oper == GT_IND) && addr->TypeIs(TYP_REF, TYP_BYREF) && tree->TypeIs(TYP_I_IMPL))
                 {
                     // We try to access GC object's type, let's see if we know the exact type already
                     // First, we're trying to do that via gtGetClassHandle.
                     //
                     bool                 isExact   = false;
                     bool                 isNonNull = false;
-                    CORINFO_CLASS_HANDLE handle    = gtGetClassHandle(addr, &isExact, &isNonNull);
+                    CORINFO_CLASS_HANDLE handle =
+                        addr->TypeIs(TYP_REF) ? gtGetClassHandle(addr, &isExact, &isNonNull) : NO_CLASS_HANDLE;
                     if (isExact && (handle != NO_CLASS_HANDLE))
                     {
                         JITDUMP("IND(obj) is actually a class handle for %s\n", eeGetClassName(handle));
@@ -14063,6 +14064,40 @@ void Compiler::fgValueNumberTree(GenTree* tree)
                             vnStore->VNPUniqueWithExc(tree->TypeGet(),
                                                       vnStore->VNPExceptionSet(tree->gtGetOp1()->gtVNPair));
                         break;
+
+                    case GT_HEAP_VALUE:
+                    {
+                        GenTreeHeapValue* escape = tree->AsHeapValue();
+                        escape->gtReachingIndex  = escape->gtEscapeIndex;
+                        if (escape->TypeIs(TYP_REF))
+                        {
+                            // A reassignment can make the local's summary include allocations
+                            // that do not reach this particular use.
+                            GenTree* source = escape->gtOp1->gtEffectiveVal();
+                            if (source->OperIs(GT_LCL_VAR) && source->TypeIs(TYP_BYREF))
+                            {
+                                source =
+                                    optPropGetValue(source->AsLclVar()->GetLclNum(), source->AsLclVar()->GetSsaNum(),
+                                                    optPropKind::OPK_REFERENCE_SOURCE);
+                            }
+                            if (source != nullptr)
+                            {
+                                if (source->TypeIs(TYP_REF) || source->IsIntegralConst(0))
+                                {
+                                    escape->gtReachingIndex = BAD_VAR_NUM;
+                                }
+                                else if (source->IsCall() &&
+                                         ((source->AsCall()->gtCallMoreFlags & GTF_CALL_M_DEFERRED_ALLOCATION) != 0))
+                                {
+                                    escape->gtReachingIndex = source->AsCall()->gtDeferredAllocation->index;
+                                }
+                            }
+                        }
+                        // Keep the witness distinct from its possibly-stack-pointing input.
+                        tree->gtVNPair = vnStore->VNPUniqueWithExc(tree->TypeGet(),
+                                                                   vnStore->VNPExceptionSet(escape->gtOp1->gtVNPair));
+                        break;
+                    }
 
                     case GT_BITCAST:
                     {

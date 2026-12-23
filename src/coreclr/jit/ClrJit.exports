@@ -4,6 +4,7 @@
 EXPORTS
     getJit
     jitStartup
+    jitGenerateInterpIR
     getLikelyClasses
     getLikelyMethods
     jitBuildString

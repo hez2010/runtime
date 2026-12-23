@@ -3,6 +3,7 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(INTERPRETER_SOURCES
   compiler.cpp
   compileropt.cpp
+  jitir.cpp
   intops.cpp
   interpconfig.cpp
   interpmethoddata.cpp

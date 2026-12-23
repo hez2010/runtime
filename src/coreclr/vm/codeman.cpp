@@ -8,6 +8,9 @@
 #include "jitinterface.h"
 #include "corjit.h"
 #include "jithost.h"
+#if defined(FEATURE_INTERPRETER) && defined(FEATURE_DYNAMIC_CODE_COMPILED) && !defined(FEATURE_STATICALLY_LINKED)
+#include "interpcodegen.h"
+#endif
 #include "eetwain.h"
 #include "eeconfig.h"
 #include "excep.h"
@@ -3860,6 +3863,18 @@ BOOL InterpreterJitManager::LoadInterpreter()
     if (IsInterpreterLoaded())
         return TRUE;
 
+#if defined(FEATURE_DYNAMIC_CODE_COMPILED) && !defined(FEATURE_STATICALLY_LINKED)
+    // Load the version-checked host JIT outside the interpreter load lock.
+    // Both locks are CrstSingleUseLock and must not be nested.
+    GenerateInterpIR generateIR = nullptr;
+    if (CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_InterpUseJit) != 0)
+    {
+        EEJitManager* jit = ExecutionManager::GetEEJitManager();
+        if (jit->LoadJIT())
+            generateIR = reinterpret_cast<GenerateInterpIR>(GetProcAddress(jit->m_JITCompiler, "jitGenerateInterpIR"));
+    }
+#endif
+
     // Use m_interpreterLoadLock to ensure that the interpreter is loaded on one thread only
     CrstHolder chRead(&m_interpreterLoadLock);
 
@@ -3885,6 +3900,15 @@ BOOL InterpreterJitManager::LoadInterpreter()
 #endif
     LoadAndInitializeJIT(ExecutionManager::GetInterpreterName() DEBUGARG(interpreterPath), &m_interpreterHandle, &newInterpreter, &g_interpreterLoadData, getClrVmOs());
 #endif // FEATURE_STATICALLY_LINKED && !FEATURE_DYNAMIC_CODE_COMPILED
+
+#if defined(FEATURE_DYNAMIC_CODE_COMPILED) && !defined(FEATURE_STATICALLY_LINKED)
+    if (newInterpreter != nullptr && generateIR != nullptr)
+    {
+        auto setGenerator = reinterpret_cast<SetInterpIRGenerator>(GetProcAddress(m_interpreterHandle, "setInterpIRGenerator"));
+        if (setGenerator != nullptr)
+            setGenerator(generateIR);
+    }
+#endif
 
     // Publish the interpreter.
     m_interpreter = newInterpreter;

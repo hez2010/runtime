@@ -525,6 +525,8 @@ t0 =    LCL_VAR   byref  V03 arg3         u:1 (last use) $c0
         RETURN    void   $200
 ```
 
+The optional [CoreCLR interpreter backend](interpreter-codegen.md) consumes this linear IR directly and emits interpreter instructions before native lowering.
+
 ## <a name="lowering"></a>Lowering
 
 Lowering is responsible for transforming the IR in such a way that the control flow, and any register requirements,

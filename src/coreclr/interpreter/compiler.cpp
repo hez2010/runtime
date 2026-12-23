@@ -2357,7 +2357,8 @@ bool InterpCompiler::CompileMethod()
 
     CreateILVars();
 
-    GenerateCode(m_methodInfo);
+    if (!TryGenerateJitIR() && !m_pRetryData->NeedsRetry())
+        GenerateCode(m_methodInfo);
 
     if (m_pRetryData->NeedsRetry())
     {
@@ -8934,6 +8935,51 @@ void InterpCompiler::InstrumentBlockCounts()
     }
 }
 
+void InterpCompiler::EmitEntryProlog()
+{
+    m_currentILOffset = -1;
+
+#if DEBUG
+    if (InterpConfig.InterpHalt().contains(m_compHnd, m_methodHnd, m_classHnd, &m_methodInfo->args))
+        AddIns(INTOP_HALT);
+#endif
+
+    if (m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_DEBUG_CODE))
+    {
+        InterpInst *methodEnter = AddIns(INTOP_DEBUG_METHOD_ENTER);
+        methodEnter->data[0] = -1; // placeholder, patched during emit when first seq point is found
+    }
+
+    // We need to always generate this opcode because even if we have no IL locals, we may have
+    //  global vars which contain managed pointers or interior pointers
+    m_pInitLocalsIns = AddIns(INTOP_INITLOCALS);
+    // if (methodInfo->options & CORINFO_OPT_INIT_LOCALS)
+    // FIXME: We can't currently skip zeroing locals because we don't have accurate liveness for global refs and byrefs
+    m_pInitLocalsIns->data[0] = m_ILLocalsOffset;
+    m_pInitLocalsIns->data[1] = m_ILLocalsSize;
+
+    // Safepoint at each method entry. This could be done as part of a call, rather than
+    // adding an opcode.
+#ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
+    // Reserve a second word so methods with an auxiliary activation flag can be patched before publication.
+    m_pEntrySafepointIns = AddIns(INTOP_SAFEPOINT_AND_SKIP);
+    m_pEntrySafepointIns->data[0] = 0;
+#else
+    AddIns(INTOP_SAFEPOINT);
+#endif // FEATURE_READYTORUN_AUXILIARY_MODULES
+#ifdef PERFTRACING_DISABLE_THREADS
+    if (m_emitSamplingProfiler)
+        AddIns(INTOP_PROF_SAMPLEPOINT);
+#ifdef TARGET_BROWSER
+    if (m_emitBrowserProfiler)
+    {
+        AddIns(INTOP_PROF_ENTER);
+        m_pLastNewIns->data[0] = GetMethodDataItemIndex(m_methodHnd);
+    }
+#endif // TARGET_BROWSER
+#endif // PERFTRACING_DISABLE_THREADS
+}
+
 void InterpCompiler::GenerateCode(CORINFO_METHOD_INFO* methodInfo)
 {
     bool readonly = false;
@@ -9052,49 +9098,8 @@ void InterpCompiler::GenerateCode(CORINFO_METHOD_INFO* methodInfo)
     CreateBasicBlocks(methodInfo);
     InitializeClauseBuildingBlocks(methodInfo);
 
-    m_currentILOffset = -1;
-
-#if DEBUG
-    if (InterpConfig.InterpHalt().contains(m_compHnd, m_methodHnd, m_classHnd, &m_methodInfo->args))
-        AddIns(INTOP_HALT);
-#endif
-
-    if (m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_DEBUG_CODE))
-    {
-        InterpInst *methodEnter = AddIns(INTOP_DEBUG_METHOD_ENTER);
-        methodEnter->data[0] = -1; // placeholder, patched during emit when first seq point is found
-    }
-
-    // We need to always generate this opcode because even if we have no IL locals, we may have
-    //  global vars which contain managed pointers or interior pointers
-    m_pInitLocalsIns = AddIns(INTOP_INITLOCALS);
-    // if (methodInfo->options & CORINFO_OPT_INIT_LOCALS)
-    // FIXME: We can't currently skip zeroing locals because we don't have accurate liveness for global refs and byrefs
-    m_pInitLocalsIns->data[0] = m_ILLocalsOffset;
-    m_pInitLocalsIns->data[1] = m_ILLocalsSize;
-
+    EmitEntryProlog();
     codeEnd = m_ip + m_ILCodeSize;
-
-    // Safepoint at each method entry. This could be done as part of a call, rather than
-    // adding an opcode.
-#ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
-    // Reserve a second word so methods with an auxiliary activation flag can be patched before publication.
-    m_pEntrySafepointIns = AddIns(INTOP_SAFEPOINT_AND_SKIP);
-    m_pEntrySafepointIns->data[0] = 0;
-#else
-    AddIns(INTOP_SAFEPOINT);
-#endif // FEATURE_READYTORUN_AUXILIARY_MODULES
-#ifdef PERFTRACING_DISABLE_THREADS
-    if (m_emitSamplingProfiler)
-        AddIns(INTOP_PROF_SAMPLEPOINT);
-#ifdef TARGET_BROWSER
-    if (m_emitBrowserProfiler)
-    {
-        AddIns(INTOP_PROF_ENTER);
-        m_pLastNewIns->data[0] = GetMethodDataItemIndex(m_methodHnd);
-    }
-#endif // TARGET_BROWSER
-#endif // PERFTRACING_DISABLE_THREADS
 
     if (m_continuationArgIndex != -1)
     {

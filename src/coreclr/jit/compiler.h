@@ -12448,6 +12448,9 @@ public:
     void compDoComponentUnitTestsOnce();
 #endif // DEBUG
 
+    // Non-null only for a root compilation requested by the interpreter.
+    IInterpIRBuilder* compInterpBuilder = nullptr;
+
     int  compCompileAfterInit(CORINFO_MODULE_HANDLE classPtr,
                               void**                methodCodePtr,
                               uint32_t*             methodCodeSize,
@@ -12646,6 +12649,7 @@ protected:
 #if defined(TARGET_ARMARCH) || defined(TARGET_RISCV64)
     bool compRsvdRegCheck(FrameLayoutState curState);
 #endif
+    bool genInterpreterIR();
     void compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFlags* compileFlags);
 
     // Clear annotations produced during optimizations; to be used between iterations when repeating opts.

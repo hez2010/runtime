@@ -28,6 +28,11 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(TestLibraryProjectPath)" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)JitIR.csproj" Condition="'$(_RunInterpreterDirectly)' != 'true'">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <OutputItemType>Content</OutputItemType>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </ProjectReference>
     <ProjectReference Include="$(MSBuildThisFileDirectory)Interpreter.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <OutputItemType>Content</OutputItemType>

@@ -5,6 +5,7 @@
 #define _COMPILER_H_
 
 #include "intops.h"
+#include "interpcodegen.h"
 #include "datastructs.h"
 #include "enum_class_flags.h"
 #include <new>
@@ -162,28 +163,6 @@ enum StackType {
 #endif
 };
 
-// Types relevant for interpreter vars and opcodes. They are used in the final
-// stages of the codegen and can be used during execution.
-enum InterpType {
-    InterpTypeI1 = 0,
-    InterpTypeU1,
-    InterpTypeI2,
-    InterpTypeU2,
-    InterpTypeI4,
-    InterpTypeI8,
-    InterpTypeR4,
-    InterpTypeR8,
-    InterpTypeO,
-    InterpTypeVT,
-    InterpTypeByRef,
-    InterpTypeVoid,
-#ifdef TARGET_64BIT
-    InterpTypeI = InterpTypeI8
-#else
-    InterpTypeI = InterpTypeI4
-#endif
-};
-
 #ifdef DEBUG
 extern thread_local bool t_interpDump;
 
@@ -251,49 +230,6 @@ struct InterpCallReturnInfo
     uint32_t ilOffset;
     uint32_t postCallNativeOffset;
     int32_t returnValueVarOffset;
-};
-
-struct InterpInst
-{
-    InterpInst *pNext, *pPrev;
-    union
-    {
-        InterpBasicBlock *pTargetBB; // target basic block for branch instructions
-        InterpBasicBlock **ppTargetBBTable; // basic block table for switch instruction
-        InterpCallInfo *pCallInfo; // additional information for call instructions
-    } info;
-
-    int32_t opcode;
-    int32_t ilOffset;
-    int32_t nativeOffset;
-    uint32_t flags;
-    int32_t dVar;
-    int32_t sVars[3]; // Currently all instructions have at most 3 sregs
-
-    int32_t data[];
-
-    void SetDVar(int32_t dv)
-    {
-        dVar = dv;
-    }
-
-    void SetSVar(int32_t sv1)
-    {
-        sVars[0] = sv1;
-    }
-
-    void SetSVars2(int32_t sv1, int32_t sv2)
-    {
-        sVars[0] = sv1;
-        sVars[1] = sv2;
-    }
-
-    void SetSVars3(int32_t sv1, int32_t sv2, int32_t sv3)
-    {
-        sVars[0] = sv1;
-        sVars[1] = sv2;
-        sVars[2] = sv3;
-    }
 };
 
 #define CALL_ARGS_SVAR  -2
@@ -586,6 +522,12 @@ public:
     {
 
     }
+
+    bool IsFirstAttempt() const
+    {
+        return m_tryCount == 1;
+    }
+
     bool NeedsRetry() const
     {
         return m_needsRetry;
@@ -620,6 +562,7 @@ public:
 
 class InterpCompiler
 {
+    friend class InterpIRBuilder;
     friend class InterpIAllocator;
     friend class InterpGcSlotAllocator;
     friend class InterpILOpcodePeeps;
@@ -1092,6 +1035,8 @@ private:
 #endif // FEATURE_READYTORUN_AUXILIARY_MODULES
     int32_t* m_pDebugMethodEnterSeqPointSlot = nullptr; // fixup slot for first seq point offset in INTOP_DEBUG_METHOD_ENTER
 
+    bool TryGenerateJitIR();
+    void EmitEntryProlog();
     void FixLocallocRet();
     void AllocOffsets();
     int32_t ComputeCodeSize();

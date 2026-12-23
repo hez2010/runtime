@@ -118,6 +118,7 @@ set( JIT_SOURCES
   boundscheckcoalesce.cpp
   buildstring.cpp
   codegencommon.cpp
+  codegeninterp.cpp
   codegenlinear.cpp
   compiler.cpp
   copyprop.cpp

@@ -5003,6 +5003,13 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
 
     fgNodeThreading = NodeThreading::LIR;
 
+    if (compInterpBuilder != nullptr)
+    {
+        // Interpreter IR uses virtual variables, before target lowering,
+        // containment and physical register allocation.
+        return;
+    }
+
     // Enable this to gather statistical data such as
     // call and register argument info, flowgraph and loop info, etc.
     compJitStats();
@@ -7134,6 +7141,17 @@ int Compiler::compCompileHelper(CORINFO_MODULE_HANDLE classPtr,
 
     compCompile(methodCodePtr, methodCodeSize, compileFlags);
 
+    if (compInterpBuilder != nullptr)
+    {
+        assert(!compIsForInlining());
+        bool success = genInterpreterIR();
+#ifdef FEATURE_JIT_METHOD_PERF
+        if (pCompJitTimer != nullptr)
+            pCompJitTimer->Terminate(this, CompTimeSummaryInfo::s_compTimeSummary, false);
+#endif
+        return success ? CORJIT_OK : CORJIT_SKIPPED;
+    }
+
 #ifdef DEBUG
     if (compIsForInlining())
     {
@@ -7579,7 +7597,8 @@ int jitNativeCode(CORINFO_METHOD_HANDLE methodHnd,
                   void**                methodCodePtr,
                   uint32_t*             methodCodeSize,
                   JitFlags*             compileFlags,
-                  void*                 inlineInfoPtr)
+                  void*                 inlineInfoPtr,
+                  IInterpIRBuilder*     interpBuilder)
 {
     //
     // A non-NULL inlineInfo means we are compiling the inlinee method.
@@ -7625,6 +7644,7 @@ START:
         uint32_t*             methodCodeSize;
         JitFlags*             compileFlags;
         InlineInfo*           inlineInfo;
+        IInterpIRBuilder*     interpBuilder;
 #if MEASURE_CLRAPI_CALLS
         WrapICorJitInfo* wrapCLR;
 #endif
@@ -7643,6 +7663,7 @@ START:
     param.methodCodeSize     = methodCodeSize;
     param.compileFlags       = compileFlags;
     param.inlineInfo         = inlineInfo;
+    param.interpBuilder      = interpBuilder;
 #if MEASURE_CLRAPI_CALLS
     param.wrapCLR = nullptr;
 #endif
@@ -7702,6 +7723,7 @@ START:
             }
 
             pParam->pComp = new (compilerMem, jitstd::placement_t()) Compiler(pParam->pAlloc, pParam->methodHnd, pParam->compHnd, pParam->methodInfo, pParam->inlineInfo);
+            pParam->pComp->compInterpBuilder = pParam->interpBuilder;
 
 #if MEASURE_CLRAPI_CALLS
             pParam->wrapCLR = WrapICorJitInfo::makeOne(pParam->pAlloc, pParam->pComp, pParam->compHnd);
@@ -7738,7 +7760,9 @@ START:
 
         result = param.result;
 
-    if (!inlineInfo &&
+    // A failed interpreter attempt may already have appended IR. Its caller
+    // discards that attempt and retries with the normal interpreter importer.
+    if (!inlineInfo && (interpBuilder == nullptr) &&
         (result == CORJIT_INTERNALERROR || result == CORJIT_RECOVERABLEERROR || result == CORJIT_IMPLLIMITATION ||
          result == CORJIT_R2R_UNSUPPORTED) &&
         !jitFallbackCompile)

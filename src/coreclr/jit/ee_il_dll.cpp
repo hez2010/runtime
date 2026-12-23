@@ -18,6 +18,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #endif
 #include "emit.h"
 #include "corexcep.h"
+#include "../interpreter/inc/interpcodegen.h"
 
 #if !defined(HOST_UNIX)
 #include <io.h>    // For _dup, _setmode
@@ -294,6 +295,30 @@ CorJitResult CILJit::compileMethod(ICorJitInfo*         compHnd,
     }
 
     return CorJitResult(result);
+}
+
+// Optional entry point used only by the in-process CoreCLR interpreter. The
+// ordinary JIT entry point can never select this backend or return its IR.
+extern "C" DLLEXPORT CorJitResult jitGenerateInterpIR(ICorJitInfo* compHnd, CORINFO_METHOD_INFO* methodInfo,
+                                                      IInterpIRBuilder* builder, unsigned version)
+{
+    if (!g_jitInitialized || (builder == nullptr) || (version != INTERP_IR_VERSION))
+        return CORJIT_SKIPPED;
+
+    // Preserve host ISA support, but do not instrument this speculative
+    // compilation or publish native debug/PGO information to the EE.
+    CORJIT_FLAGS flags;
+    compHnd->getJitFlags(&flags, sizeof(flags));
+    JitFlags jitFlags;
+    jitFlags.SetInstructionSetFlags(flags.GetInstructionSetFlags());
+    if (flags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_NO_INLINING))
+        jitFlags.Set(JitFlags::JIT_FLAG_NO_INLINING);
+
+    JitTls jitTls(compHnd);
+    void* unusedCode = nullptr;
+    uint32_t unusedSize = 0;
+    return static_cast<CorJitResult>(jitNativeCode(methodInfo->ftn, methodInfo->scope, compHnd, methodInfo, &unusedCode,
+                                                  &unusedSize, &jitFlags, nullptr, builder));
 }
 
 void CILJit::ProcessShutdownWork(ICorStaticInfo* statInfo)
